@@ -1842,3 +1842,214 @@ def test_tc_detection_active_scans_2():
             ),
         },
     )
+
+
+# The FD09 format: service UUID 0xFD09, and the usual payload (byte 0 is
+# page + (type << 2)) after SensorPush's company ID 0x0E36.
+FD09_SERVICE_UUID = "0000fd09-0000-1000-8000-00805f9b34fb"
+V2_SERVICE_UUID = "ef090000-11d6-42ba-93b8-9dd7ec090ab0"
+
+# Captured from a TC.x running a test build of the FD09 format.
+TCX_FD09_DATA_PAGE = bytes.fromhex("08fa0d0000")
+TCX_FD09_DEVICE_ID_PAGE = bytes.fromhex("0b00ffff01")
+# Advert and scan response of that TC.x, as logged by a scanner.
+TCX_FD09_RAW = (
+    bytes.fromhex("020106" "030209fd" "08ff360e08ef0d0000" "1509")
+    + b"SensorPush TC.x 0805"
+    + bytes.fromhex("020a05")
+)
+
+TEMPERATURE = DeviceKey(key="temperature", device_id=None)
+HUMIDITY = DeviceKey(key="humidity", device_id=None)
+PRESSURE = DeviceKey(key="pressure", device_id=None)
+
+
+def make_fd09_service_info(
+    manufacturer_data: dict[int, bytes],
+    name: str = "SensorPush TC.x 0805",
+    service_uuids: list[str] | None = None,
+    raw: bytes | None = None,
+) -> BluetoothServiceInfoBleak:
+    return make_bluetooth_service_info(
+        name=name,
+        manufacturer_data=manufacturer_data,
+        service_data={},
+        service_uuids=([FD09_SERVICE_UUID] if service_uuids is None else service_uuids),
+        address="aa:bb:cc:dd:ee:ff",
+        rssi=-60,
+        source="local",
+        raw=raw,
+    )
+
+
+def _values(result: SensorUpdate) -> dict[DeviceKey, float | None]:
+    return {
+        key: value.native_value
+        for key, value in result.entity_values.items()
+        if key.key != "signal_strength"
+    }
+
+
+def test_tcx_fd09():
+    parser = SensorPushBluetoothDeviceData()
+    result = parser.update(make_fd09_service_info({0x0E36: TCX_FD09_DATA_PAGE}))
+    assert result == SensorUpdate(
+        title=None,
+        devices={
+            None: SensorDeviceInfo(
+                name="TC.x 0805",
+                model="TC.x",
+                manufacturer="SensorPush",
+                sw_version=None,
+                hw_version=None,
+            )
+        },
+        entity_descriptions={
+            DeviceKey(key="temperature", device_id=None): SensorDescription(
+                device_key=DeviceKey(key="temperature", device_id=None),
+                device_class=SensorDeviceClass.TEMPERATURE,
+                native_unit_of_measurement=Units.TEMP_CELSIUS,
+            ),
+            DeviceKey(key="signal_strength", device_id=None): SensorDescription(
+                device_key=DeviceKey(key="signal_strength", device_id=None),
+                device_class=SensorDeviceClass.SIGNAL_STRENGTH,
+                native_unit_of_measurement=Units.SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+            ),
+        },
+        entity_values={
+            DeviceKey(key="signal_strength", device_id=None): SensorValue(
+                device_key=DeviceKey(key="signal_strength", device_id=None),
+                name="Signal " "Strength",
+                native_value=-60,
+            ),
+            DeviceKey(key="temperature", device_id=None): SensorValue(
+                device_key=DeviceKey(key="temperature", device_id=None),
+                name="Temperature",
+                native_value=23.62,
+            ),
+        },
+    )
+
+
+def test_tcx_fd09_raw():
+    parser = SensorPushBluetoothDeviceData()
+    result = parser.update(
+        make_fd09_service_info({0x0E36: bytes.fromhex("08ef0d0000")}, raw=TCX_FD09_RAW)
+    )
+    assert result.devices[None].model == "TC.x"
+    assert _values(result) == {TEMPERATURE: 22.94}
+
+
+def test_tcx_fd09_without_name():
+    """Passive scans miss the scan response, so the model comes from the payload."""
+    parser = SensorPushBluetoothDeviceData()
+    result = parser.update(
+        make_fd09_service_info({0x0E36: TCX_FD09_DATA_PAGE}, name="")
+    )
+    assert result.devices[None].model == "TC.x"
+    assert result.devices[None].name == "TC.x EEFF"
+    assert _values(result) == {TEMPERATURE: 23.62}
+
+
+def test_tcx_fd09_device_id_page():
+    parser = SensorPushBluetoothDeviceData()
+    result = parser.update(make_fd09_service_info({0x0E36: TCX_FD09_DEVICE_ID_PAGE}))
+    assert result.devices[None].model == "TC.x"
+    assert _values(result) == {}
+
+
+def test_tcx_fd09_same_reading_after_device_id_page():
+    """The data and device id pages share one key: the id page must not change
+    the reading, and a repeated reading must still decode after it."""
+    parser = SensorPushBluetoothDeviceData()
+    reading_a = {0x0E36: TCX_FD09_DATA_PAGE}
+    reading_b = {0x0E36: bytes.fromhex("08ef0d0000")}
+    id_page = {0x0E36: TCX_FD09_DEVICE_ID_PAGE}
+    expected = [23.62, 23.62, 22.94, 22.94, 23.62]
+    for manufacturer_data, temperature in zip(
+        (reading_a, id_page, reading_b, id_page, reading_a), expected, strict=True
+    ):
+        result = parser.update(make_fd09_service_info(manufacturer_data))
+        assert _values(result) == {TEMPERATURE: temperature}
+
+
+def test_ht_w_fd09():
+    """The same payload as test_ht_w, in the FD09 format."""
+    parser = SensorPushBluetoothDeviceData()
+    result = parser.update(
+        make_fd09_service_info(
+            {0x0E36: bytes.fromhex("049ac9a546")}, name="SensorPush HT.w 0CA1"
+        )
+    )
+    assert result.devices[None].model == "HT.w"
+    assert _values(result) == {TEMPERATURE: 20.53, HUMIDITY: 44.9}
+
+
+def test_htp_xw_fd09():
+    """The same payload as test_htp_w_large_data_set, in the FD09 format."""
+    parser = SensorPushBluetoothDeviceData()
+    result = parser.update(
+        make_fd09_service_info({0x0E36: bytes.fromhex("005e365b3abbb6")}, name="")
+    )
+    assert result.devices[None].model == "HTP.xw"
+    assert _values(result) == {TEMPERATURE: 22.3, HUMIDITY: 52.81, PRESSURE: 997.59}
+
+
+def test_fd09_switch_from_legacy_with_cached_data():
+    """A sensor that switched to FD09 while the stack still holds its legacy data."""
+    parser = SensorPushBluetoothDeviceData()
+    uuids = [V2_SERVICE_UUID, FD09_SERVICE_UUID]
+    parser.update(
+        make_fd09_service_info(
+            {59400: b"\r\x00\x00", 0x0E36: TCX_FD09_DEVICE_ID_PAGE}, service_uuids=uuids
+        )
+    )
+    result = parser.update(
+        make_fd09_service_info(
+            {59400: b"\r\x00\x00", 0x0E36: TCX_FD09_DATA_PAGE}, service_uuids=uuids
+        )
+    )
+    assert result.devices[None].model == "TC.x"
+    assert _values(result) == {TEMPERATURE: 23.62}
+
+
+def test_fd09_switch_back_to_legacy_with_cached_data():
+    """A sensor that switched back while the stack still holds its FD09 data."""
+    parser = SensorPushBluetoothDeviceData()
+    uuids = [V2_SERVICE_UUID, FD09_SERVICE_UUID]
+    parser.update(
+        make_fd09_service_info(
+            {0x0E36: TCX_FD09_DATA_PAGE, 59400: b"\r\x00\x00"}, service_uuids=uuids
+        )
+    )
+    result = parser.update(
+        make_fd09_service_info(
+            {0x0E36: TCX_FD09_DATA_PAGE, 63752: b"\r\x00\x00"}, service_uuids=uuids
+        )
+    )
+    assert result.devices[None].model == "TC.x"
+    assert _values(result) == {TEMPERATURE: 23.56}
+
+
+def test_fd09_without_company_id_is_not_a_sensor():
+    """FD09 without data under 0x0E36 is not a SensorPush V2 sensor."""
+    for manufacturer_data in (
+        {0x3A0C: b""},  # another device using FD09
+        {0x360E: TCX_FD09_DATA_PAGE},  # byte-swapped company ID
+        {0x0E36: b""},  # company ID with no payload
+    ):
+        parser = SensorPushBluetoothDeviceData()
+        result = parser.update(make_fd09_service_info(manufacturer_data))
+        assert result.devices == {}
+        assert _values(result) == {}
+
+
+def test_legacy_company_id_bytes_not_stripped_without_fd09():
+    """Without FD09 the payload starts at the first byte, as before."""
+    parser = SensorPushBluetoothDeviceData()
+    result = parser.update(
+        make_fd09_service_info(
+            {0x0E36: TCX_FD09_DATA_PAGE}, service_uuids=[V2_SERVICE_UUID]
+        )
+    )
+    assert _values(result) == {}
