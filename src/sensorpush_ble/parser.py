@@ -36,6 +36,11 @@ LOCAL_NAMES = {
 SENSORPUSH_SERVICE_UUID_HT1 = "ef090000-11d6-42ba-93b8-9dd7ec090aa9"
 SENSORPUSH_SERVICE_UUID_V2 = "ef090000-11d6-42ba-93b8-9dd7ec090ab0"
 
+# Newer V2 firmware can advertise this 16-bit UUID instead, with the usual
+# payload after SensorPush's company ID rather than in its place.
+SENSORPUSH_SERVICE_UUID_FD09 = "0000fd09-0000-1000-8000-00805f9b34fb"
+SENSORPUSH_COMPANY_ID = 0x0E36
+
 SENSORPUSH_PACK_PARAMS = {
     64: [[-40.0, 140.0, 0.0025], [0.0, 100.0, 0.0025], [30000.0, 125000.0, 1.0]],
     65: [[-40.0, 125.0, 0.0025], [0.0, 100.0, 0.0025]],
@@ -55,8 +60,14 @@ SENSORPUSH_DATA_TYPES = {
 
 
 def _find_latest_data(
-    manufacturer_data: dict[int, bytes], is_ht1: bool
+    manufacturer_data: dict[int, bytes], is_ht1: bool, is_fd09: bool
 ) -> bytes | None:
+    if is_fd09:
+        data = manufacturer_data.get(SENSORPUSH_COMPANY_ID)
+        if data and data[0] & 0x03 == 0:
+            return data
+        return None
+
     for id_ in reversed(list(manufacturer_data)):
         data = int(id_).to_bytes(2, byteorder="little") + manufacturer_data[id_]
         if is_ht1:
@@ -153,6 +164,11 @@ def determine_device_type(
     if local_name == "s" and SENSORPUSH_SERVICE_UUID_HT1 in service_info.service_uuids:
         return "HT1"
 
+    if SENSORPUSH_SERVICE_UUID_FD09 in service_info.service_uuids:
+        if data := manufacturer_data.get(SENSORPUSH_COMPANY_ID):
+            return SENSORPUSH_DEVICE_TYPES.get(64 + (data[0] >> 2))
+        return None
+
     device_type: str | None = None
     for match_name, model_name in LOCAL_NAMES.items():
         if match_name in local_name:
@@ -197,7 +213,11 @@ class SensorPushBluetoothDeviceData(BluetoothData):
             # and we need to wait for the next update.
             return
 
-        if data := _find_latest_data(changed_manufacturer_data, is_ht1):
+        is_fd09 = (
+            SENSORPUSH_SERVICE_UUID_FD09 in service_info.service_uuids
+            and SENSORPUSH_COMPANY_ID in changed_manufacturer_data
+        )
+        if data := _find_latest_data(changed_manufacturer_data, is_ht1, is_fd09):
             device_type_id = 1 if is_ht1 else 64 + (data[0] >> 2)
             if known_device_type := SENSORPUSH_DEVICE_TYPES.get(device_type_id):
                 device_type = known_device_type
